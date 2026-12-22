@@ -263,7 +263,15 @@ pub fn join_command(words: &[String]) -> Result<String, Refusal> {
 
 /// A release build of a host's package, which only `xtask dist` asks for by setting
 /// `CONCORD_DIST_RELEASE`, and any other build that sets `CONCORD_TSNET_REQUIRED=1`.
-pub fn required(dist: Option<&OsStr>, public: Option<&OsStr>) -> bool {
+///
+/// iOS links the Core as a static library, so there is no Tailscale library beside it to load
+/// and pin. `xtask dist` therefore must not make the library required there; an explicit
+/// `CONCORD_TSNET_REQUIRED=1` still does, so an iOS build asking for the unsupported library
+/// fails rather than quietly leaving it out.
+pub fn required(dist: Option<&OsStr>, public: Option<&OsStr>, os: &str) -> bool {
+    if os == "ios" {
+        return public.is_some_and(|value| value == "1");
+    }
     dist.is_some() || public.is_some_and(|value| value == "1")
 }
 
@@ -419,5 +427,5 @@ fn normalize(path: &Path) -> PathBuf {
 /// A release build pins the library it ships beside. Android's is inside the signed package,
 /// where nothing can be swapped beside it.
 pub fn pins(required: bool, os: &str) -> bool {
-    required && os != "android"
+    required && os != "android" && os != "ios"
 }

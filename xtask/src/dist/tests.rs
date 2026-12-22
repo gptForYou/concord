@@ -30,7 +30,7 @@ fn built_with(dir: &Path, pin: Option<String>, plugin_pin: Option<String>, core:
     inputs.directories.insert(dir.to_path_buf());
     Built {
         core: dir.join("concord"),
-        library: dir.join("libconcord_tsnet.so"),
+        library: Some(dir.join("libconcord_tsnet.so")),
         pin,
         easytier: Some(easytier::Plugin {
             library: dir.join("libconcord_easytier.so"),
@@ -98,6 +98,28 @@ fn the_manifest_describes_what_was_put_beside_it() {
         .modified()
         .unwrap();
     assert_eq!(first, second, "an unchanged core is left alone");
+}
+
+#[test]
+fn an_ios_build_publishes_only_the_static_core() {
+    let temp = tempfile::tempdir().unwrap();
+    let out = temp.path().join("out");
+    fs::create_dir_all(&out).unwrap();
+    let core = temp.path().join("libconcord_ios.a");
+    fs::write(&core, "static core").unwrap();
+    let built = Built {
+        core,
+        library: None,
+        pin: None,
+        easytier: None,
+        version: "0.1.0".to_string(),
+        inputs: inputs::Inputs::default(),
+    };
+    publish(&options(&out, "aarch64-apple-ios"), &built).unwrap();
+    let found = manifest(&out);
+    assert_eq!(found["core"]["file"], "libconcord_ios.a");
+    assert!(found.get("tsnet").is_none());
+    assert!(out.join("libconcord_ios.a").is_file());
 }
 
 #[cfg(unix)]
@@ -263,14 +285,14 @@ fn the_core_and_library_are_taken_from_cargo_messages() {
         "executable": null,
     }));
     let manifest = Path::new("/w/bins/android/Cargo.toml");
-    let found = artifacts(&[script(""), core.clone()].join("\n"), manifest).unwrap();
+    let found = artifacts(&[script(""), core.clone()].join("\n"), manifest, false).unwrap();
     assert_eq!(found.core, Path::new("/t/release/libconcord.so"));
     assert_eq!(
-        found.library,
-        Path::new("/t/build/tsnet/out/libconcord_tsnet.so")
+        found.library.as_deref(),
+        Some(Path::new("/t/build/tsnet/out/libconcord_tsnet.so"))
     );
     assert_eq!((found.version.as_str(), found.pin), ("0.2.0", None));
-    let pinned = artifacts(&[script("ab12"), core.clone()].join("\n"), manifest).unwrap();
+    let pinned = artifacts(&[script("ab12"), core.clone()].join("\n"), manifest, false).unwrap();
     assert_eq!(pinned.pin.as_deref(), Some("ab12"));
     let silent = json!({
         "reason": "build-script-executed",
@@ -278,8 +300,30 @@ fn the_core_and_library_are_taken_from_cargo_messages() {
         "out_dir": "/t/build/tsnet/out",
         "env": [["CONCORD_TSNET_LIBRARY", "libconcord_tsnet.so"]],
     });
-    assert!(artifacts(&[silent.to_string(), core].join("\n"), manifest).is_err());
-    assert!(artifacts("", manifest).is_err());
+    assert!(artifacts(&[silent.to_string(), core].join("\n"), manifest, false).is_err());
+    assert!(artifacts("", manifest, false).is_err());
+}
+
+#[test]
+fn an_ios_core_is_the_static_library_without_a_tsnet_entry() {
+    let message = |value: Value| value.to_string();
+    let core = message(json!({
+        "reason": "compiler-artifact",
+        "package_id": "path+file:///w/bins/ios#concord-ios@0.2.0",
+        "manifest_path": "/w/bins/ios/Cargo.toml",
+        "target": { "name": "concord_ios" },
+        "filenames": ["/t/aarch64-apple-ios/release/libconcord_ios.a"],
+        "executable": null,
+    }));
+    let manifest = Path::new("/w/bins/ios/Cargo.toml");
+    let found = artifacts(&core, manifest, true).unwrap();
+    assert_eq!(
+        found.core,
+        Path::new("/t/aarch64-apple-ios/release/libconcord_ios.a")
+    );
+    assert_eq!(found.library, None);
+    assert_eq!((found.version.as_str(), found.pin), ("0.2.0", None));
+    assert!(artifacts(&core, manifest, false).is_err());
 }
 
 #[cfg(unix)]

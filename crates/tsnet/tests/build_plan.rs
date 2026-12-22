@@ -612,23 +612,35 @@ fn a_path_cargo_cannot_carry_on_one_line_is_refused() {
 }
 
 #[test]
-fn only_a_required_build_outside_android_pins() {
+fn only_a_required_build_outside_android_and_ios_pins() {
     assert!(build_plan::pins(true, "macos"));
     assert!(build_plan::pins(true, "windows"));
     assert!(!build_plan::pins(true, "android"));
+    assert!(!build_plan::pins(true, "ios"));
     assert!(!build_plan::pins(false, "linux"));
 }
 
 #[test]
 fn a_dist_release_is_required_whatever_the_public_variable_says() {
     let required = |dist: Option<&str>, public: Option<&str>| {
-        build_plan::required(dist.map(OsStr::new), public.map(OsStr::new))
+        build_plan::required(dist.map(OsStr::new), public.map(OsStr::new), "linux")
     };
     assert!(!required(None, None));
     assert!(!required(None, Some("0")));
     assert!(required(None, Some("1")));
     assert!(required(Some(""), None));
     assert!(required(Some("/a/Info.plist"), Some("0")));
+}
+
+#[test]
+fn ios_requires_the_library_only_when_asked_for_explicitly() {
+    let required = |dist: Option<&str>, public: Option<&str>| {
+        build_plan::required(dist.map(OsStr::new), public.map(OsStr::new), "ios")
+    };
+    assert!(!required(None, None));
+    assert!(!required(Some(""), None));
+    assert!(!required(None, Some("0")));
+    assert!(required(None, Some("1")));
 }
 
 #[test]

@@ -56,6 +56,12 @@ const MACOS_MINIMUM: &str = "13.0";
 
 const DEPLOYMENT_TARGET: &str = "MACOSX_DEPLOYMENT_TARGET";
 
+/// What an unset `IPHONEOS_DEPLOYMENT_TARGET` becomes. It matches the Runner target in
+/// `ios/Runner.xcodeproj`, so every object linked into the app declares the same minimum.
+const IOS_MINIMUM: &str = "13.0";
+
+const IOS_DEPLOYMENT_TARGET: &str = "IPHONEOS_DEPLOYMENT_TARGET";
+
 /// The `MACOSX_DEPLOYMENT_TARGET` every process of a build for `target` sees: the host's, else
 /// `MACOS_MINIMUM` for an Apple target. rustc refuses an empty one, so that counts as unset.
 pub fn deployment_target(target: &str, env: impl Fn(&str) -> Option<String>) -> Option<String> {
@@ -65,6 +71,18 @@ pub fn deployment_target(target: &str, env: impl Fn(&str) -> Option<String>) -> 
             target
                 .ends_with("-apple-darwin")
                 .then(|| MACOS_MINIMUM.to_string())
+        })
+}
+
+/// The `IPHONEOS_DEPLOYMENT_TARGET` every process of a build for `target` sees: the host's, else
+/// [`IOS_MINIMUM`] for an iOS target. rustc refuses an empty one, so that counts as unset.
+pub fn ios_deployment_target(target: &str, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    env(IOS_DEPLOYMENT_TARGET)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            target
+                .ends_with("-apple-ios")
+                .then(|| IOS_MINIMUM.to_string())
         })
 }
 
@@ -504,6 +522,28 @@ mod tests {
             assert_eq!(resolved(target, Some("14.0")).as_deref(), Some("14.0"));
         }
         for target in ["x86_64-unknown-linux-gnu", "aarch64-linux-android"] {
+            for host in [None, Some("")] {
+                assert_eq!(resolved(target, host), None, "{target}");
+            }
+            assert_eq!(resolved(target, Some("14.0")).as_deref(), Some("14.0"));
+        }
+    }
+
+    #[test]
+    fn an_ios_build_has_a_fixed_minimum_unless_the_host_sets_one() {
+        let resolved = |target: &str, host: Option<&str>| {
+            ios_deployment_target(target, |name| {
+                (name == IOS_DEPLOYMENT_TARGET).then(|| host.map(str::to_string))?
+            })
+        };
+        for host in [None, Some("")] {
+            assert_eq!(resolved("aarch64-apple-ios", host).as_deref(), Some("13.0"));
+        }
+        assert_eq!(
+            resolved("aarch64-apple-ios", Some("14.0")).as_deref(),
+            Some("14.0")
+        );
+        for target in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
             for host in [None, Some("")] {
                 assert_eq!(resolved(target, host), None, "{target}");
             }

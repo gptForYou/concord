@@ -33,7 +33,8 @@ struct Options {
 #[derive(Debug)]
 struct Built {
     core: PathBuf,
-    library: PathBuf,
+    /// `None` for iOS, whose static Core cannot load a Tailscale library.
+    library: Option<PathBuf>,
     /// The hash the core was built to demand of the library.
     pin: Option<String>,
     easytier: Option<easytier::Plugin>,
@@ -102,6 +103,15 @@ fn android(target: &str) -> bool {
     target.contains("-android")
 }
 
+fn ios(target: &str) -> bool {
+    target.ends_with("-apple-ios")
+}
+
+/// The Cargo target name of the package's core artifact.
+fn core_target(ios: bool) -> &'static str {
+    if ios { "concord_ios" } else { "concord" }
+}
+
 fn build(workspace: &Path, options: &Options) -> Result<Built, String> {
     let deployment =
         environment::deployment_target(&options.target, |name| std::env::var(name).ok());
@@ -129,10 +139,12 @@ fn build(workspace: &Path, options: &Options) -> Result<Built, String> {
 
     let package = if android(&options.target) {
         "android"
+    } else if ios(&options.target) {
+        "ios"
     } else {
         "desktop"
     };
-    let sdk = macos_sdk(&options.target)?;
+    let sdk = apple_sdk(&options.target)?;
     let (plugin, plugin_listed) = match &plugin_workspace {
         Some(directory) => {
             let (plugin, listed) = easytier::build(
@@ -153,6 +165,13 @@ fn build(workspace: &Path, options: &Options) -> Result<Built, String> {
     if let Some(sdk) = sdk {
         cargo.env("SDKROOT", sdk);
     }
+    if ios(&options.target) {
+        if let Some(deployment) =
+            environment::ios_deployment_target(&options.target, |name| std::env::var(name).ok())
+        {
+            cargo.env("IPHONEOS_DEPLOYMENT_TARGET", deployment);
+        }
+    }
     let output = cargo
         .stderr(Stdio::inherit())
         .stdout(Stdio::piped())
@@ -162,7 +181,11 @@ fn build(workspace: &Path, options: &Options) -> Result<Built, String> {
         return Err("the release build failed".to_string());
     }
     let manifest = workspace.join("bins").join(package).join("Cargo.toml");
-    let artifacts = artifacts(&String::from_utf8_lossy(&output.stdout), &manifest)?;
+    let artifacts = artifacts(
+        &String::from_utf8_lossy(&output.stdout),
+        &manifest,
+        ios(&options.target),
+    )?;
 
     // A binary's dep-info names every local source and every path a build script watches.
     let this = std::env::current_exe().map_err(|err| format!("xtask's own path: {err}"))?;
@@ -207,17 +230,29 @@ fn build_command(
 
 /// Xcode's build phases put the toolchain's clang, which has no default SDK, ahead of
 /// `/usr/bin/clang` on PATH, and Flutter's hook runner drops `SDKROOT`.
-fn macos_sdk(target: &str) -> Result<Option<OsString>, String> {
-    let wanted = target.ends_with("-apple-darwin") && cfg!(target_os = "macos");
-    if !wanted || std::env::var_os("SDKROOT").is_some() {
+fn apple_sdk(target: &str) -> Result<Option<OsString>, String> {
+    let sdk = if target.ends_with("-apple-darwin") {
+        "macosx"
+    } else if ios(target) {
+        "iphoneos"
+    } else {
+        return Ok(None);
+    };
+    if !cfg!(target_os = "macos") {
         return Ok(None);
     }
+    if let Some(existing) = std::env::var_os("SDKROOT") {
+        // Xcode often exports the macOS SDK. An iOS build must not inherit it.
+        if !ios(target) || existing.to_string_lossy().contains("iPhoneOS") {
+            return Ok(None);
+        }
+    }
     let output = Command::new("xcrun")
-        .args(["--sdk", "macosx", "--show-sdk-path"])
+        .args(["--sdk", sdk, "--show-sdk-path"])
         .output()
         .map_err(|err| format!("xcrun: {err}"))?;
     if !output.status.success() {
-        return Err("xcrun found no macOS SDK".to_string());
+        return Err(format!("xcrun found no {sdk} SDK"));
     }
     Ok(Some(String::from_utf8_lossy(&output.stdout).trim().into()))
 }
@@ -225,12 +260,12 @@ fn macos_sdk(target: &str) -> Result<Option<OsString>, String> {
 #[derive(Debug)]
 struct Artifacts {
     core: PathBuf,
-    library: PathBuf,
+    library: Option<PathBuf>,
     pin: Option<String>,
     version: String,
 }
 
-fn artifacts(messages: &str, manifest: &Path) -> Result<Artifacts, String> {
+fn artifacts(messages: &str, manifest: &Path, ios: bool) -> Result<Artifacts, String> {
     let (mut core, mut library) = (None, None);
     for line in messages.lines() {
         let Ok(message) = serde_json::from_str::<Value>(line) else {
@@ -240,23 +275,27 @@ fn artifacts(messages: &str, manifest: &Path) -> Result<Artifacts, String> {
         let id = text(&message["package_id"]);
         match message["reason"].as_str() {
             Some("compiler-artifact")
-                if message["target"]["name"] == "concord"
+                if message["target"]["name"] == core_target(ios)
                     && Path::new(&text(&message["manifest_path"])) == manifest =>
             {
-                // The Android package is also an rlib; the host loads the shared object.
+                // The Android package is also an rlib; the host loads the shared object. iOS
+                // links the static library into its Packet Tunnel extension.
                 let path = message["executable"].as_str().or_else(|| {
                     let files = message["filenames"].as_array()?;
-                    files
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .find(|file| file.ends_with(".so"))
+                    files.iter().filter_map(Value::as_str).find(|file| {
+                        if ios {
+                            file.ends_with(".a")
+                        } else {
+                            file.ends_with(".so")
+                        }
+                    })
                 });
                 if let Some(path) = path {
                     let version = id.rsplit(['#', '@']).next().unwrap_or_default();
                     core = Some((PathBuf::from(path), version.to_string()));
                 }
             }
-            Some("build-script-executed") if id.contains("#concord-tsnet@") => {
+            Some("build-script-executed") if !ios && id.contains("#concord-tsnet@") => {
                 let value = |name: &str| {
                     let pairs = message["env"].as_array()?;
                     let found = pairs.iter().find(|pair| pair[0] == name)?;
@@ -271,12 +310,17 @@ fn artifacts(messages: &str, manifest: &Path) -> Result<Artifacts, String> {
         }
     }
     let (core, version) = core.ok_or("cargo reported no core")?;
-    let (library, pin) = library.ok_or("cargo reported no Tailscale library")?;
-    let pin = pin.ok_or("the Tailscale build script reported no pin")?;
+    let (library, pin) = if ios {
+        (None, None)
+    } else {
+        let (library, pin) = library.ok_or("cargo reported no Tailscale library")?;
+        let pin = pin.ok_or("the Tailscale build script reported no pin")?;
+        (Some(library), Some(pin))
+    };
     Ok(Artifacts {
         core,
         library,
-        pin: Some(pin).filter(|pin| !pin.is_empty()),
+        pin: pin.filter(|pin| !pin.is_empty()),
         version,
     })
 }
@@ -374,24 +418,30 @@ fn publish(options: &Options, built: &Built) -> Result<(), String> {
         Ok::<_, String>((name.to_os_string(), bytes, hash))
     };
     let core = stage(&built.core)?;
-    let library = stage(&built.library)?;
+    let library = built.library.as_deref().map(stage).transpose()?;
     let plugin = match &built.easytier {
         Some(plugin) => Some((stage(&plugin.library)?, plugin.pin.as_deref())),
         None => None,
     };
     let android = android(&options.target);
-    check_pin(
-        android,
-        "Tailscale",
-        built.pin.as_deref(),
-        &library.2,
-        &core.1,
-    )?;
+    if let Some(library) = &library {
+        check_pin(
+            android,
+            "Tailscale",
+            built.pin.as_deref(),
+            &library.2,
+            &core.1,
+        )?;
+    }
     if let Some((plugin, pin)) = &plugin {
         check_pin(android, "EasyTier", *pin, &plugin.2, &core.1)?;
     }
     let staged_plugin = plugin.as_ref().map(|(plugin, _)| plugin);
-    for (name, bytes, _) in [&core, &library].into_iter().chain(staged_plugin) {
+    for (name, bytes, _) in [&core]
+        .into_iter()
+        .chain(library.as_ref())
+        .chain(staged_plugin)
+    {
         let destination = out.join(name);
         let staged = staging.join(name);
         // An unchanged file keeps its modification time, so the host sees nothing new.
@@ -407,16 +457,18 @@ fn publish(options: &Options, built: &Built) -> Result<(), String> {
         "target": options.target,
         "version": built.version,
         "core": { "file": name(&core.0), "sha256": core.2 },
-        "tsnet": {
-            "file": name(&library.0),
-            "sha256": library.2,
-            "pinned": built.pin.is_some(),
-        },
         "inputs": {
             "files": listed(&built.inputs.files)?,
             "directories": listed(&built.inputs.directories)?,
         },
     });
+    if let Some(library) = &library {
+        content["tsnet"] = json!({
+            "file": name(&library.0),
+            "sha256": library.2,
+            "pinned": built.pin.is_some(),
+        });
+    }
     if let Some((plugin, pin)) = &plugin {
         content["easytier"] = json!({
             "file": name(&plugin.0),

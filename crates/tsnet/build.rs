@@ -43,6 +43,7 @@ fn main() {
     let required = build_plan::required(
         env::var_os("CONCORD_DIST_RELEASE").as_deref(),
         env::var_os("CONCORD_TSNET_REQUIRED").as_deref(),
+        &cargo.os,
     );
     watch(&cargo);
     let given = env::var_os("CONCORD_TSNET_SHA256");
@@ -104,6 +105,16 @@ fn watch_file(path: &Path) {
 }
 
 fn build(cargo: &Cargo, required: bool) -> Result<Built, Refusal> {
+    // The iOS Core is a static library linked into a Packet Tunnel extension. It cannot load a
+    // dylib from its bundle the way the desktop, Android and HarmonyOS hosts do, and Go supports
+    // only c-archive for GOOS=ios. Leave Tailscale out of the iOS static library until the Go
+    // side is linked statically; a profile that enables it will report the missing library.
+    if cargo.os == "ios" {
+        return Err(Refusal(
+            "an iOS core is a static library and cannot load the Tailscale library".to_string(),
+        ));
+    }
+
     let name = build_plan::library_name(&cargo.os);
     let work = cargo.out.join("work");
     remove(fs::remove_dir_all(&work))?;
